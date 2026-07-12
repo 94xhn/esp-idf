@@ -130,6 +130,31 @@ std::string make_response() {
     return std::string(response, response_length);
 }
 
+// Same handshake as make_response(), but the frame following the HTTP upgrade headers is a
+// WebSocket CLOSE control frame (opcode 0x8) carrying a single payload byte. This is malformed
+// per RFC 6455 Section 5.5.1 (a close status code, if present, must be 2 bytes), but a
+// malicious or buggy server could still send it.
+std::string make_close_frame_response_with_truncated_status_code() {
+    char response[WS_BUFFER_SIZE];
+    const char* expected_accept_key = "HSmrc0sMlYUkAGmm5OPpG2HaGWk=";
+    int response_length = snprintf(response, WS_BUFFER_SIZE,
+                                   "HTTP/1.1 101 Switching Protocols\r\n"
+                                   "Upgrade: websocket\r\n"
+                                   "Connection: Upgrade\r\n"
+                                   "Sec-WebSocket-Accept: %s\r\n"
+                                   "\r\n", expected_accept_key);
+    // CLOSE frame, FIN=1, opcode=0x8, MASK=0 (server->client frames are not masked), payload_len=1
+    unsigned char ws_frame_header[] = {0x88, 0x01};
+    unsigned char ws_payload[] = {0x05}; // single truncated "status code" byte
+
+    std::memcpy(response + response_length, ws_frame_header, sizeof(ws_frame_header));
+    response_length += sizeof(ws_frame_header);
+
+    std::memcpy(response + response_length, ws_payload, sizeof(ws_payload));
+    response_length += sizeof(ws_payload);
+    return std::string(response, response_length);
+}
+
 // Callback function for mock_write
 int mock_write_callback(esp_transport_handle_t transport, const char *request_sent, int len, int timeout_ms, int num_call) {
     // Assertions to validate the parameters
@@ -160,6 +185,13 @@ int mock_poll_read_callback(esp_transport_handle_t t, int timeout_ms, int num_ca
 int mock_valid_read_callback(esp_transport_handle_t transport, char *buffer, int len, int timeout_ms, int num_call)
 {
     std::string websocket_response = make_response();
+    std::memcpy(buffer, websocket_response.data(), websocket_response.size());
+    return websocket_response.size();
+}
+
+int mock_close_frame_truncated_status_code_read_callback(esp_transport_handle_t transport, char *buffer, int len, int timeout_ms, int num_call)
+{
+    std::string websocket_response = make_close_frame_response_with_truncated_status_code();
     std::memcpy(buffer, websocket_response.data(), websocket_response.size());
     return websocket_response.size();
 }
@@ -345,6 +377,31 @@ TEST_CASE("WebSocket Transport Connection", "[success]")
         // Now buffer is empty, ws_poll_read should call parent poll
         esp_transport_poll_read(websocket_transport.get(), timeout);
         REQUIRE(parent_poll_calls == 1);
+    }
+
+    SECTION("CLOSE frame with truncated 1-byte payload does not read out of bounds") {
+        // Regression test: a CLOSE control frame (opcode 0x8) with a payload of exactly
+        // 1 byte is malformed per RFC 6455 Section 5.5.1 (a status code, if present, must
+        // occupy 2 bytes), but a malicious or buggy server can still send it. The internal
+        // control-frame buffer is sized to exactly payload_len (1 byte here), so the previous
+        // unconditional `ntohs(*(uint16_t*)buffer)` read 2 bytes from a 1-byte heap
+        // allocation - a 1-byte heap-buffer-overflow read caught by ASan.
+        mock_read_Stub(mock_close_frame_truncated_status_code_read_callback);
+        mock_poll_read_Stub(mock_poll_read_callback);
+        // With the OOB read fixed, execution reaches the CLOSE-echo path, which polls the
+        // parent transport for writability before echoing back a zero-payload CLOSE frame.
+        mock_poll_write_ExpectAndReturn(parent_handle.get(), timeout, 1);
+
+        REQUIRE(esp_transport_connect(websocket_transport.get(), host, port, timeout) == 0);
+
+        char buffer[WS_BUFFER_SIZE];
+        // Must not crash / must not be flagged by AddressSanitizer as a heap-buffer-overflow.
+        // With the OOB read fixed, the truncated status code is only logged (not parsed), and
+        // the CLOSE handshake completion fails because the mocked parent transport has no
+        // real socket for esp_transport_poll_connection_closed() to observe, so read() returns
+        // an error (< 0) rather than 0/1 - the important assertion is simply "no crash".
+        int read_len = esp_transport_read(websocket_transport.get(), buffer, sizeof(buffer), timeout);
+        REQUIRE(read_len < 0);
     }
 }
 

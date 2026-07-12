@@ -1135,9 +1135,15 @@ static int esp_transport_ws_handle_control_frames(esp_transport_handle_t t, char
 
     } else if (ws->frame_state.opcode == WS_OPCODE_CLOSE) {
         // handle CLOSE by the server: send a zero payload frame
-        if (buffer && payload_len > 0) {     // if some payload, print out the status code
+        // RFC 6455 Section 5.5.1: if a close status code is present, it occupies the first
+        // 2 bytes of the payload. A payload of exactly 1 byte is a protocol violation, but a
+        // malicious or buggy peer could still send it, so guard against reading past the
+        // (possibly 1-byte) control_frame_buffer allocated by the caller.
+        if (buffer && payload_len >= 2) {     // if some payload, print out the status code
             uint16_t *code_network_order = (uint16_t *) buffer;
             ESP_LOGI(TAG, "Got CLOSE frame with status code=%u", ntohs(*code_network_order));
+        } else if (buffer && payload_len > 0) {
+            ESP_LOGW(TAG, "Got CLOSE frame with truncated status code (payload_len=%d)", payload_len);
         }
 
         if (client_closed == false) {
